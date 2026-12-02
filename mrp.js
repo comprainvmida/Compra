@@ -1782,6 +1782,7 @@ function renderCostos(v) {
         <option value="ME" ${STATE.fCostos.type === "ME" ? "selected" : ""}>Solo ME</option>
       </select>
       <label class="toggle-lbl"><input type="checkbox" id="fco_zero" ${STATE.fCostos.onlyZero ? "checked" : ""}> Solo sin costo ($0)</label>
+      <button id="btn_imp_costos" class="primary" style="padding:8px 14px;font-size:.86rem">Cargar Histórico de Precios (Excel)</button>
     </div>
     <div class="tablebox"><table class="mrp-table">
       <thead><tr>
@@ -1834,6 +1835,7 @@ function renderCostos(v) {
   $("#fco_q").oninput = e => { STATE.fCostos.q = e.target.value; paintRows(); };
   $("#fco_type").onchange = e => { STATE.fCostos.type = e.target.value; paintRows(); };
   $("#fco_zero").onchange = e => { STATE.fCostos.onlyZero = e.target.checked; paintRows(); };
+  $("#btn_imp_costos").onclick = () => openBulkCostImportModal(paintRows);
 }
 
 function openUpdateCostModal(code, onSaved) {
@@ -1902,6 +1904,472 @@ async function openCostHistoryModal(code) {
       </tbody>
     </table></div>
     <div class="bar" style="margin-top:14px"><button type="button" onclick="this.closest('dialog').close()">Cerrar</button></div>`;
+}
+
+// -------------------- 6B. CARGA DE ÚLTIMO PRECIO DESDE HISTÓRICO EXCEL (SAP / $ Y BsS) --------------------
+function parseExcelDate(val) {
+  if (val == null || val === "") return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return new Date(val.getFullYear(), val.getMonth(), val.getDate(), 12, 0, 0);
+  }
+  if (typeof val === "number" && Number.isFinite(val) && val > 20000 && val < 90000) {
+    // Fecha serial de Excel (base 1899-12-30)
+    const ms = Math.round((val - 25569) * 86400 * 1000);
+    const d = new Date(ms);
+    return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 12, 0, 0);
+  }
+  const s = String(val).trim();
+  // DD/MM/YYYY o DD-MM-YYYY
+  let m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  if (m) {
+    let yr = Number(m[3]);
+    if (yr < 100) yr += 2000;
+    const mo = Number(m[2]) - 1;
+    const dy = Number(m[1]);
+    const d = new Date(yr, mo, dy, 12, 0, 0);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  // YYYY-MM-DD
+  m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+  if (m) {
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  const fallback = new Date(s);
+  return Number.isNaN(fallback.getTime()) ? null : fallback;
+}
+
+function parseCostHistoryWorkbook(wb) {
+  const sheetName = wb.SheetNames.find(n => /precio|costo|histor|compra/i.test(n)) || wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: null });
+  if (!rows.length) return { sheetName, records: [], ignoredRows: 0 };
+
+  let headerIdx = -1;
+  let colMap = {};
+
+  for (let r = 0; r < Math.min(12, rows.length); r++) {
+    const row = rows[r] || [];
+    const temp = {};
+    for (let c = 0; c < row.length; c++) {
+      const raw = String(row[c] ?? "").trim();
+      if (!raw) continue;
+      const h = normText(raw);
+      const rawLow = raw.toLowerCase();
+
+      if (temp.code === undefined && (h === "numero de articulo" || h === "codigo" || h === "cod" || h === "codigo insumo" || h === "articulo")) {
+        temp.code = c;
+      } else if (temp.name === undefined && (h.includes("descripcion") || h === "nombre" || h === "insumo")) {
+        temp.name = c;
+      } else if (temp.date === undefined && (h.includes("fecha") || h.includes("contabilizacion"))) {
+        temp.date = c;
+      } else if (temp.doc === undefined && (h.includes("numero de documento") || h === "documento" || h === "oc" || h === "factura")) {
+        temp.doc = c;
+      } else if (temp.provider === undefined && (h.includes("proveedor") || h.includes("cliente"))) {
+        temp.provider = c;
+      } else if (temp.priceUsdBcv === undefined && (rawLow.includes("$") || h.includes("bcv") && h.includes("precio") || h.includes("precio en usd") || h.includes("precio usd"))) {
+        temp.priceUsdBcv = c;
+      } else if (temp.currency === undefined && (h.includes("moneda") || h === "currency")) {
+        temp.currency = c;
+      } else if (temp.rate === undefined && (h.includes("tasa") || h.includes("tipo de cambio"))) {
+        temp.rate = c;
+      } else if (temp.price === undefined && (h === "precio" || h === "costo" || h === "costo unitario" || h === "precio unitario")) {
+        temp.price = c;
+      }
+    }
+    if (temp.code !== undefined && (temp.price !== undefined || temp.priceUsdBcv !== undefined)) {
+      headerIdx = r;
+      colMap = temp;
+      break;
+    }
+  }
+
+  // Respaldo exacto del formato MG(Historico de Precios MP).xlsx
+  if (headerIdx < 0) {
+    headerIdx = 0;
+    colMap = { doc: 1, date: 3, provider: 4, code: 5, name: 6, price: 7, priceUsdBcv: 8, currency: 9, rate: 10 };
+  }
+
+  const records = [];
+  let ignoredRows = 0;
+
+  for (let r = headerIdx + 1; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row) continue;
+    const code = row[colMap.code] != null ? String(row[colMap.code]).trim() : "";
+    if (!code || code === "0") { ignoredRows++; continue; }
+
+    const rawPrice = colMap.price !== undefined ? cleanNum(row[colMap.price]) : 0;
+    const rawUsdBcv = colMap.priceUsdBcv !== undefined ? cleanNum(row[colMap.priceUsdBcv]) : 0;
+    const rawRate = colMap.rate !== undefined ? cleanNum(row[colMap.rate]) : 0;
+    const currency = colMap.currency !== undefined && row[colMap.currency] != null ? String(row[colMap.currency]).trim().toUpperCase() : "";
+    const dateObj = colMap.date !== undefined ? parseExcelDate(row[colMap.date]) : null;
+    const docNum = colMap.doc !== undefined && row[colMap.doc] != null ? String(row[colMap.doc]).trim() : "";
+    const provider = colMap.provider !== undefined && row[colMap.provider] != null ? String(row[colMap.provider]).trim() : "";
+    const name = colMap.name !== undefined && row[colMap.name] != null ? String(row[colMap.name]).trim() : code;
+
+    // Ignorar filas sin precio (> 0)
+    if (rawPrice <= 0 && rawUsdBcv <= 0) {
+      ignoredRows++;
+      continue;
+    }
+
+    const isUsd = currency === "USD" || currency === "$" || currency === "US$";
+    const isBs = currency.startsWith("BS") || currency === "VES";
+
+    let usdPrice = 0;
+    let currencyWarn = false;
+    let sourceLabel = "";
+
+    if (isUsd) {
+      usdPrice = rawPrice > 0 ? rawPrice : rawUsdBcv;
+      sourceLabel = "USD";
+    } else if (isBs) {
+      if (rawUsdBcv > 0) {
+        usdPrice = rawUsdBcv;
+        sourceLabel = `${currency} → $ BCV`;
+      } else {
+        // Caso real detectado: documento marcado en BsS con Precio en $ BCV = 0 (posible precio digitado en USD)
+        usdPrice = rawPrice;
+        currencyWarn = true;
+        const calcDiv = rawRate > 0 ? rawPrice / rawRate : 0;
+        sourceLabel = `${currency} sin $ BCV (Precio=${fmt(rawPrice, 2)} | ÷Tasa=${fmt(calcDiv, 4)})`;
+      }
+    } else {
+      // Sin moneda especificada: priorizar $ BCV si existe, si no Precio
+      usdPrice = rawUsdBcv > 0 ? rawUsdBcv : rawPrice;
+      sourceLabel = rawUsdBcv > 0 ? "$ BCV" : (currency || "Sin moneda");
+      if (!currency && rawUsdBcv <= 0) currencyWarn = true;
+    }
+
+    records.push({
+      rowNum: r + 1,
+      code,
+      name,
+      dateObj,
+      dateTs: dateObj ? dateObj.getTime() : 0,
+      docNum,
+      docSort: Number(docNum.replace(/\D/g, "")) || 0,
+      provider,
+      rawPrice,
+      rawUsdBcv,
+      rawRate,
+      currency: currency || "—",
+      usdPrice: Math.round(usdPrice * 10000) / 10000,
+      currencyWarn,
+      sourceLabel
+    });
+  }
+
+  return { sheetName, records, ignoredRows };
+}
+
+function analyzeCostHistory(records) {
+  // Agrupar todas las compras por código y ordenar por Fecha DESC, luego N° Documento DESC
+  const byCode = new Map();
+  for (const rec of records) {
+    if (!byCode.has(rec.code)) byCode.set(rec.code, []);
+    byCode.get(rec.code).push(rec);
+  }
+
+  const results = [];
+  for (const [code, list] of byCode.entries()) {
+    list.sort((a, b) => (b.dateTs - a.dateTs) || (b.docSort - a.docSort) || (b.rowNum - a.rowNum));
+    const latest = list[0];
+    const mat = STATE.materials.get(code) || null;
+    const curCost = mat ? num(mat.cost) : 0;
+    const curDate = mat?.cost_updated_at ? new Date(mat.cost_updated_at) : null;
+    const curDateDayTs = curDate ? new Date(curDate.getFullYear(), curDate.getMonth(), curDate.getDate(), 12, 0, 0).getTime() : 0;
+
+    let status = "ACTUALIZAR";
+    let action = "update";
+    let note = `${list.length} compra(s) en archivo · ${latest.sourceLabel}`;
+
+    if (!mat) {
+      status = "NO_CATALOGO";
+      action = "skip";
+      note = `Código no existe en Catálogo e Inventario (${list.length} compras en archivo).`;
+    } else if (latest.currencyWarn) {
+      status = "REVISAR_MONEDA";
+      action = "skip"; // Seguro por defecto: el usuario valida el monto exacto en $
+      note = `Última compra marcada en ${latest.currency} con "$ BCV = 0". Verifique si el precio real en $ es ${fmtUsd(latest.rawPrice)}.`;
+    } else if (curDateDayTs > 0 && latest.dateTs > 0 && latest.dateTs < curDateDayTs) {
+      status = "FECHA_ANTERIOR";
+      action = "skip";
+      note = `En sistema ya existe un costo más reciente (${curDate.toLocaleDateString("es-VE")} vs archivo ${latest.dateObj.toLocaleDateString("es-VE")}).`;
+    } else if (Math.abs(latest.usdPrice - curCost) < 0.0001) {
+      status = "SIN_CAMBIO";
+      action = "skip";
+      note = `El último precio (${fmtUsd(latest.usdPrice)}) es igual al vigente.`;
+    } else if (curCost > 0 && Math.abs((latest.usdPrice - curCost) / curCost) > 0.5) {
+      status = "VARIACION_ALTA";
+      action = "update";
+      const pct = ((latest.usdPrice - curCost) / curCost) * 100;
+      note = `Variación fuerte (${pct > 0 ? "+" : ""}${fmt(pct, 1)}%) respecto al costo vigente · ${latest.sourceLabel}.`;
+    }
+
+    results.push({
+      idx: results.length,
+      code,
+      mat,
+      latest,
+      historyCount: list.length,
+      curCost,
+      newCost: latest.usdPrice,
+      status,
+      action,
+      note
+    });
+  }
+
+  // Ordenar: alertas primero, luego actualizaciones, luego sin cambio, luego no en catálogo
+  const rank = { REVISAR_MONEDA: 0, VARIACION_ALTA: 1, FECHA_ANTERIOR: 2, ACTUALIZAR: 3, SIN_CAMBIO: 4, NO_CATALOGO: 5 };
+  results.sort((a, b) => (rank[a.status] - rank[b.status]) || a.code.localeCompare(b.code));
+  results.forEach((r, i) => { r.idx = i; });
+  return results;
+}
+
+function openBulkCostImportModal(onDone) {
+  const d = $("#dlg");
+  d.classList.add("wide-dlg");
+  const closeDlg = () => { d.classList.remove("wide-dlg"); d.close(); };
+  d.onclose = () => d.classList.remove("wide-dlg");
+
+  let analyzed = [];
+  let meta = { fileName: "", sheetName: "", totalRows: 0, ignoredRows: 0 };
+  let filterMode = "TO_UPDATE"; // ALL, TO_UPDATE, ALERTS, SAME, MISSING
+
+  const renderUploadStep = () => {
+    d.innerHTML = `
+      <h2>Cargar Histórico de Precios (Última Compra en $)</h2>
+      <p class="notice" style="margin:8px 0 14px">
+        Compatible directamente con el reporte <strong>MG(Historico de Precios MP).xlsx</strong> (SAP). El sistema agrupa todas las compras por código, identifica la <strong>fecha más reciente</strong>, toma el monto en <strong>USD</strong> (usando <em>Precio en $ BCV</em> cuando la compra fue en <strong>BsS / BS</strong>) y detecta alertas antes de actualizar Supabase.
+      </p>
+      <label>Seleccione el archivo Excel (.xlsx / .xls / .csv) *
+        <input type="file" id="bc_file" accept=".xlsx,.xls,.csv">
+      </label>
+      <div class="err" id="bc_err"></div>
+      <div class="bar" style="margin-top:14px">
+        <button type="button" id="bc_cls" style="margin-left:auto">Cancelar</button>
+      </div>`;
+
+    $("#bc_cls").onclick = closeDlg;
+    $("#bc_file").onchange = async e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      $("#bc_err").textContent = "";
+      try {
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: "array" });
+        const res = parseCostHistoryWorkbook(wb);
+        if (!res.records.length) {
+          $("#bc_err").textContent = "No se encontraron registros de precios válidos (> 0).";
+          return;
+        }
+        meta = { fileName: file.name, sheetName: res.sheetName, totalRows: res.records.length, ignoredRows: res.ignoredRows };
+        analyzed = analyzeCostHistory(res.records);
+        const hasAlerts = analyzed.some(x => ["REVISAR_MONEDA", "VARIACION_ALTA", "FECHA_ANTERIOR"].includes(x.status));
+        filterMode = hasAlerts ? "ALERTS" : "TO_UPDATE";
+        renderReviewStep();
+      } catch (err) {
+        console.error(err);
+        $("#bc_err").textContent = "Error al leer el archivo: " + (err.message || err);
+      }
+    };
+  };
+
+  const renderReviewStep = () => {
+    const isAlert = st => ["REVISAR_MONEDA", "VARIACION_ALTA", "FECHA_ANTERIOR"].includes(st);
+    const cUpd = analyzed.filter(x => x.status === "ACTUALIZAR" || x.status === "VARIACION_ALTA").length;
+    const cAlerts = analyzed.filter(x => isAlert(x.status)).length;
+    const cSame = analyzed.filter(x => x.status === "SIN_CAMBIO").length;
+    const cMiss = analyzed.filter(x => x.status === "NO_CATALOGO").length;
+    const willApply = analyzed.filter(x => x.action === "update" && x.mat && x.newCost > 0).length;
+
+    const visible = analyzed.filter(x => {
+      if (filterMode === "TO_UPDATE") return x.status === "ACTUALIZAR" || x.status === "VARIACION_ALTA";
+      if (filterMode === "ALERTS") return isAlert(x.status);
+      if (filterMode === "SAME") return x.status === "SIN_CAMBIO";
+      if (filterMode === "MISSING") return x.status === "NO_CATALOGO";
+      return true;
+    });
+
+    const badgeFor = st => {
+      if (st === "ACTUALIZAR") return `<span class="badge ok">ACTUALIZAR</span>`;
+      if (st === "VARIACION_ALTA") return `<span class="badge warn">VARIACIÓN ALTA</span>`;
+      if (st === "REVISAR_MONEDA") return `<span class="badge deficit">REVISAR MONEDA</span>`;
+      if (st === "FECHA_ANTERIOR") return `<span class="badge info">FECHA ANTERIOR</span>`;
+      if (st === "SIN_CAMBIO") return `<span class="badge info">SIN CAMBIO</span>`;
+      return `<span class="badge warn">NO EN CATÁLOGO</span>`;
+    };
+
+    d.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <div>
+          <h2 style="margin:0">Validar Últimos Precios de Compra (USD)</h2>
+          <div class="hint">Archivo: <strong>${esc(meta.fileName)}</strong> · ${meta.totalRows} compras analizadas → <strong>${analyzed.length}</strong> insumos únicos${meta.ignoredRows ? ` (${meta.ignoredRows} filas sin precio ignoradas)` : ""}</div>
+        </div>
+        <button type="button" class="btn-sm" id="bc_back">Cambiar archivo</button>
+      </div>
+
+      <div class="bulk-pills">
+        <button type="button" class="bulk-pill ${filterMode === "ALL" ? "on" : ""}" data-bcf="ALL">Todos (${analyzed.length})</button>
+        <button type="button" class="bulk-pill ${filterMode === "TO_UPDATE" ? "on" : ""}" data-bcf="TO_UPDATE">Por Actualizar (${cUpd})</button>
+        <button type="button" class="bulk-pill ${cAlerts ? "err" : ""} ${filterMode === "ALERTS" ? "on" : ""}" data-bcf="ALERTS">Alertas / Revisar (${cAlerts})</button>
+        <button type="button" class="bulk-pill ${filterMode === "SAME" ? "on" : ""}" data-bcf="SAME">Sin Cambio (${cSame})</button>
+        <button type="button" class="bulk-pill ${filterMode === "MISSING" ? "on" : ""}" data-bcf="MISSING">No en Catálogo (${cMiss})</button>
+      </div>
+
+      <div class="tablebox" style="max-height:46vh;overflow-y:auto"><table class="mrp-table">
+        <thead><tr>
+          <th>Estado</th><th>Insumo</th><th>Última Compra</th><th class="num">Costo Actual</th><th class="num">Nuevo Costo (USD)</th><th>Acción</th>
+        </tr></thead>
+        <tbody>
+          ${visible.map(x => {
+            const dStr = x.latest.dateObj ? x.latest.dateObj.toLocaleDateString("es-VE") : "Sin fecha";
+            const pct = x.curCost > 0 ? ((x.newCost - x.curCost) / x.curCost) * 100 : null;
+            return `<tr>
+              <td>${badgeFor(x.status)}</td>
+              <td>
+                <strong>${esc(x.mat ? x.mat.name : x.latest.name)}</strong>
+                <div class="hint"><code>${esc(x.code)}</code>${x.mat ? ` · ${esc(x.mat.um)} · ${x.mat.type}` : ""}</div>
+                <div class="hint" style="color:var(--brand)">${esc(x.note)}</div>
+              </td>
+              <td>
+                <div><strong>${dStr}</strong>${x.latest.docNum ? ` · Doc #${esc(x.latest.docNum)}` : ""}</div>
+                <div class="hint">${esc(x.latest.provider || "Sin proveedor")}</div>
+                <div class="hint">${esc(x.latest.sourceLabel)}</div>
+              </td>
+              <td class="num">${x.mat ? fmtUsd(x.curCost) : "—"}</td>
+              <td class="num">
+                ${x.mat ? `<input class="cell-inp" type="number" step="any" min="0" data-bcprice="${x.idx}" value="${x.newCost}">` : fmtUsd(x.newCost)}
+                ${pct !== null ? `<div class="hint" style="color:${pct > 0 ? "var(--danger)" : "var(--ok)"};font-weight:700">${pct > 0 ? "+" : ""}${fmt(pct, 1)}%</div>` : ""}
+              </td>
+              <td>
+                ${x.mat ? `<select class="bulk-sel" style="min-width:145px" data-bcact="${x.idx}">
+                  <option value="update" ${x.action === "update" ? "selected" : ""}>Actualizar costo</option>
+                  <option value="skip" ${x.action === "skip" ? "selected" : ""}>Omitir</option>
+                </select>` : `<span class="hint">Crear primero en Catálogo</span>`}
+              </td>
+            </tr>`;
+          }).join("") || `<tr><td colspan="6" class="hint" style="text-align:center;padding:18px">No hay registros en este filtro.</td></tr>`}
+        </tbody>
+      </table></div>
+
+      <div class="err" id="bc_save_err"></div>
+      <div class="bar" style="margin-top:14px">
+        <button type="button" class="primary" id="bc_apply" ${willApply === 0 ? "disabled" : ""}>Confirmar y Actualizar (${willApply} precios)</button>
+        <button type="button" id="bc_cls2" style="margin-left:auto">Cancelar</button>
+      </div>`;
+
+    $("#bc_cls2").onclick = closeDlg;
+    $("#bc_back").onclick = renderUploadStep;
+    d.querySelectorAll("[data-bcf]").forEach(b => b.onclick = () => { filterMode = b.dataset.bcf; renderReviewStep(); });
+
+    const refreshApplyBtn = () => {
+      const cntNow = analyzed.filter(x => x.action === "update" && x.mat && x.newCost > 0).length;
+      const btn = $("#bc_apply");
+      btn.disabled = cntNow === 0;
+      btn.textContent = `Confirmar y Actualizar (${cntNow} precios)`;
+    };
+
+    d.querySelectorAll("[data-bcact]").forEach(sel => {
+      sel.onchange = () => {
+        analyzed[Number(sel.dataset.bcact)].action = sel.value;
+        refreshApplyBtn();
+      };
+    });
+
+    d.querySelectorAll("[data-bcprice]").forEach(inp => {
+      inp.onchange = () => {
+        const entry = analyzed[Number(inp.dataset.bcprice)];
+        entry.newCost = Math.max(0, num(inp.value));
+        if (entry.newCost > 0 && entry.mat && entry.status === "REVISAR_MONEDA") {
+          entry.action = "update";
+          const sel = d.querySelector(`[data-bcact="${entry.idx}"]`);
+          if (sel) sel.value = "update";
+        }
+        refreshApplyBtn();
+      };
+    });
+
+    $("#bc_apply").onclick = async () => {
+      const btn = $("#bc_apply");
+      btn.disabled = true; btn.textContent = "Guardando en Supabase…";
+      $("#bc_save_err").textContent = "";
+      try {
+        const nowIso = new Date().toISOString();
+        const toUpdate = analyzed.filter(x => x.action === "update" && x.mat && x.newCost > 0);
+        if (!toUpdate.length) {
+          closeDlg();
+          return toast("No se seleccionaron precios para actualizar.");
+        }
+
+        const matUpserts = [];
+        const histInserts = [];
+
+        for (const x of toUpdate) {
+          const m = x.mat;
+          const oldCost = num(m.cost);
+          const newCost = x.newCost;
+          const priceDateIso = x.latest.dateObj ? x.latest.dateObj.toISOString() : nowIso;
+          const dStr = x.latest.dateObj ? x.latest.dateObj.toLocaleDateString("es-VE") : "";
+          const noteStr = [
+            x.latest.docNum ? `Doc #${x.latest.docNum}` : null,
+            dStr || null,
+            x.latest.sourceLabel || null
+          ].filter(Boolean).join(" · ");
+
+          matUpserts.push({
+            code: m.code,
+            name: m.name,
+            um: m.um,
+            type: m.type,
+            lead_time: num(m.lead_time),
+            moq: num(m.moq),
+            rounding: num(m.rounding) || 1,
+            safety_pct: num(m.safety_pct),
+            stock: num(m.stock),
+            prev_cost: oldCost,
+            cost: newCost,
+            cost_updated_at: priceDateIso,
+            updated_at: nowIso
+          });
+
+          histInserts.push({
+            mat_code: m.code,
+            old_cost: oldCost,
+            new_cost: newCost,
+            provider: x.latest.provider || null,
+            note: noteStr || "Carga histórica Excel"
+          });
+        }
+
+        await batchUpsert("mrp_materiales", matUpserts, "code");
+
+        // Insertar historial de costos por lotes
+        const CHUNK = 200;
+        for (let i = 0; i < histInserts.length; i += CHUNK) {
+          const { error: hErr } = await sb.from("mrp_costos_historial").insert(histInserts.slice(i, i + CHUNK));
+          if (hErr) throw hErr;
+        }
+
+        // Actualizar estado local
+        matUpserts.forEach(rec => STATE.materials.set(rec.code, rec));
+
+        closeDlg();
+        toast(`Precios actualizados: ${matUpserts.length} insumo(s) con fecha y proveedor de última compra.`);
+        if (onDone) onDone(); else renderView();
+      } catch (err) {
+        console.error(err);
+        $("#bc_save_err").textContent = "Error al guardar en Supabase: " + (err.message || err);
+        btn.disabled = false;
+        btn.textContent = "Reintentar";
+      }
+    };
+  };
+
+  renderUploadStep();
+  d.showModal();
 }
 
 // -------------------- 7. FÓRMULAS (BOM) SIN PÉRDIDA DE FOCO --------------------
