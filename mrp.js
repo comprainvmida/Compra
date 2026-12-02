@@ -347,10 +347,10 @@ function renderDashboard(v) {
   if (!STATE.skus.size && !STATE.materials.size) {
     v.innerHTML = `<div class="empty-hero">
       <h2>Comience su Planificación MRP</h2>
-      <p class="hint" style="max-width:540px;margin:0 auto 20px">La base de datos está lista y vacía. Puede importar directamente su archivo <strong>planificacion 1.1.xlsx</strong> para cargar todas las fórmulas, insumos y costos en Supabase, o empezar creando su primera fórmula.</p>
+      <p class="hint" style="max-width:540px;margin:0 auto 20px">La base de datos está lista. Cargue sus insumos desde <strong>Catálogo e Inventario</strong> (carga masiva con validador) o cree y cargue sus recetas en <strong>Fórmulas (BOM)</strong>.</p>
       <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
-        <button class="primary" onclick="document.getElementById('inp_xlsx').click()">Importar planificacion 1.1.xlsx</button>
-        <button onclick="STATE.tab='formulas';document.querySelector('[data-tab=formulas]').click()">Crear Primera Fórmula</button>
+        <button class="primary" onclick="STATE.tab='catalogo';document.querySelector('[data-tab=catalogo]').click()">Ir a Catálogo e Inventario</button>
+        <button onclick="STATE.tab='formulas';document.querySelector('[data-tab=formulas]').click()">Ir a Fórmulas (BOM)</button>
       </div>
     </div>`;
     return;
@@ -2731,44 +2731,7 @@ $("#btn_new_plan").onclick = () => {
   };
 };
 
-// -------------------- IMPORTACIÓN EXCEL (.XLSX) HACIA SUPABASE --------------------
-$("#inp_xlsx").onchange = async e => {
-  const file = e.target.files[0];
-  e.target.value = "";
-  if (!file) return;
-  setSync("saving", "Importando Excel…");
-  try {
-    const buf = await file.arrayBuffer();
-    const wb = XLSX.read(buf, { type: "array" });
-    const sheets = wb.SheetNames;
-    const isAppExport = sheets.includes("Analisis_MRP") && sheets.includes("Formulas_BOM");
-    const parsed = isAppExport ? parseAppExport(wb) : parseOriginalExcel(wb);
-
-    if (!parsed.materials.length && !parsed.skus.length) {
-      throw new Error("No se encontraron hojas reconocidas (ANALISIS / PLAN MES / F.* o exportación MRP).");
-    }
-
-    await batchUpsert("mrp_materiales", parsed.materials, "code");
-    await batchUpsert("mrp_skus", parsed.skus, "code");
-    if (parsed.bom.length) await batchUpsert("mrp_bom", parsed.bom, "sku_code,mat_code");
-    if (parsed.planItems.length) {
-      const piRows = parsed.planItems.map(x => ({ ...x, plan_id: STATE.activePlanId }));
-      await batchUpsert("mrp_plan_items", piRows, "plan_id,sku_code");
-    }
-    if (parsed.compras.length) {
-      const cRows = parsed.compras.map(x => ({ ...x, plan_id: STATE.activePlanId }));
-      await batchUpsert("mrp_compras", cRows, "plan_id,mat_code");
-    }
-
-    await loadAll();
-    toast(`Importación exitosa: ${parsed.materials.length} insumos, ${parsed.skus.length} SKUs y ${parsed.bom.length} líneas de receta.`);
-  } catch (err) {
-    console.error(err);
-    setSync("err");
-    toast("Error al importar Excel: " + (err.message || err), true);
-  }
-};
-
+// -------------------- UTILIDAD NUMÉRICA PARA IMPORTADORES --------------------
 function cleanNum(v) {
   if (typeof v === "number" && Number.isFinite(v)) return v;
   if (typeof v === "string") {
@@ -2777,152 +2740,6 @@ function cleanNum(v) {
     return Number.isFinite(n) ? n : 0;
   }
   return 0;
-}
-
-function parseOriginalExcel(wb) {
-  const matMap = new Map(), skuMap = new Map(), bomMap = new Map(), planMap = new Map(), compMap = new Map();
-
-  if (wb.SheetNames.includes("ANALISIS")) {
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets["ANALISIS"], { header: 1, defval: null });
-    for (let i = 3; i < rows.length; i++) {
-      const r = rows[i];
-      const code = r[0] != null ? String(r[0]).trim() : "";
-      const name = r[1] != null ? String(r[1]).trim() : "";
-      const type = r[3] != null ? String(r[3]).trim().toUpperCase() : "";
-      if (!code || !name || !["MP", "ME"].includes(type)) continue;
-      matMap.set(code, {
-        code, name, um: String(r[2] || "Kg").trim(), type,
-        lead_time: cleanNum(r[4]) || 3, moq: cleanNum(r[5]) || 1,
-        rounding: cleanNum(r[6]) || 1, safety_pct: cleanNum(r[7]) || 0.2,
-        stock: cleanNum(r[8]), cost: cleanNum(r[22]), prev_cost: 0
-      });
-      const dec = cleanNum(r[15]);
-      if (dec > 0 || r[16] || r[17]) {
-        compMap.set(code, { mat_code: code, decision_qty: dec, provider: String(r[16] || "").trim(), oc: String(r[17] || "").trim(), w1: 0, w2: 0, w3: 0, w4: 0, w5: 0 });
-      }
-    }
-  }
-
-  if (wb.SheetNames.includes("INVENTARIO")) {
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets["INVENTARIO"], { header: 1, defval: null });
-    for (let i = 4; i < rows.length; i++) {
-      const r = rows[i];
-      const code = r[0] != null ? String(r[0]).trim() : "";
-      if (code && matMap.has(code)) matMap.get(code).stock = cleanNum(r[3]);
-    }
-  }
-
-  if (wb.SheetNames.includes("AGREGAR COSTOS")) {
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets["AGREGAR COSTOS"], { header: 1, defval: null });
-    for (let i = 5; i < rows.length; i++) {
-      const r = rows[i];
-      const code = r[0] != null ? String(r[0]).trim() : "";
-      if (code && matMap.has(code)) {
-        const c = cleanNum(r[3]), pc = cleanNum(r[5]);
-        if (c > 0) matMap.get(code).cost = c;
-        if (pc > 0) matMap.get(code).prev_cost = pc;
-      }
-    }
-  }
-
-  for (const sName of wb.SheetNames) {
-    if (!sName.startsWith("F.") || sName.includes("Despulpado") || sName.includes("Base")) continue;
-    const cat = sName.replace(/^F\.\s*/i, "").trim().toUpperCase();
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sName], { header: 1, defval: null });
-    let codRow = -1;
-    for (let r = 0; r < Math.min(15, rows.length); r++) {
-      if (String(rows[r]?.[2] || "").trim().toUpperCase().startsWith("CODIGO")) { codRow = r; break; }
-    }
-    if (codRow < 0) continue;
-    const maxCol = (rows[codRow] || []).length;
-    for (let c = 3; c < maxCol; c++) {
-      const code = rows[codRow]?.[c] != null ? String(rows[codRow][c]).trim() : "";
-      const name = rows[codRow + 1]?.[c] != null ? String(rows[codRow + 1][c]).trim() : "";
-      if (!code || !name || name === "0" || code === "0") continue;
-      const uc = cleanNum(rows[codRow + 2]?.[c]) || 12;
-      const pw = cleanNum(rows[codRow + 3]?.[c]) || 1;
-      const bk = cleanNum(rows[codRow + 6]?.[c]) || 1000;
-      const bc = cleanNum(rows[codRow + 7]?.[c]) || (bk / pw);
-      const yp = pw > 0 && bk > 0 ? Math.min(100, Math.round(((bc * pw) / bk) * 1000) / 10) : 98;
-      skuMap.set(code, { code, name, category: cat, units_per_case: uc, net_weight_per_case: pw, batch_size_kg: bk, yield_pct: yp || 98, batch_size_cases: bc });
-
-      for (let r = codRow + 10; r < rows.length - 1; r++) {
-        const mCode = rows[r]?.[0] != null ? String(rows[r][0]).trim() : "";
-        const qty = cleanNum(rows[r]?.[c]);
-        if (mCode && qty > 0 && matMap.has(mCode)) {
-          bomMap.set(`${code}__${mCode}`, { sku_code: code, mat_code: mCode, qty_per_batch: qty });
-        }
-      }
-    }
-  }
-
-  if (wb.SheetNames.includes("PLAN MES")) {
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets["PLAN MES"], { header: 1, defval: null });
-    for (let i = 6; i < rows.length; i++) {
-      const r = rows[i];
-      const code = r[1] != null ? String(r[1]).trim() : "";
-      if (!code || !skuMap.has(code)) continue;
-      const fc = cleanNum(r[8]), pq = cleanNum(r[9]);
-      const w1 = cleanNum(r[12]), w2 = cleanNum(r[13]), w3 = cleanNum(r[14]), w4 = cleanNum(r[15]), w5 = cleanNum(r[16]);
-      if (fc > 0 || pq > 0 || w1 + w2 + w3 + w4 + w5 > 0) {
-        planMap.set(code, { sku_code: code, forecast: fc, plan_qty: pq, w1, w2, w3, w4, w5 });
-      }
-    }
-  }
-
-  return {
-    materials: [...matMap.values()],
-    skus: [...skuMap.values()],
-    bom: [...bomMap.values()],
-    planItems: [...planMap.values()],
-    compras: [...compMap.values()]
-  };
-}
-
-function parseAppExport(wb) {
-  const matMap = new Map(), skuMap = new Map(), bomMap = new Map(), planMap = new Map(), compMap = new Map();
-  const costRows = wb.SheetNames.includes("Costos_Compra") ? XLSX.utils.sheet_to_json(wb.Sheets["Costos_Compra"]) : [];
-  const costByCode = new Map(costRows.map(r => [String(r.Codigo || "").trim(), { cost: cleanNum(r.Ultimo_Costo_USD), prev: cleanNum(r.Costo_Anterior_USD) }]));
-
-  XLSX.utils.sheet_to_json(wb.Sheets["Analisis_MRP"]).forEach(r => {
-    const code = String(r.Codigo || "").trim();
-    if (!code) return;
-    const ci = costByCode.get(code) || { cost: cleanNum(r.Costo_Unit_USD), prev: 0 };
-    matMap.set(code, {
-      code, name: String(r.Descripcion || code).trim(), um: String(r.UM || "Kg").trim(),
-      type: String(r.Tipo || "MP").toUpperCase() === "ME" ? "ME" : "MP",
-      lead_time: cleanNum(r.Lead_Time) || 3, moq: cleanNum(r.MOQ) || 1,
-      rounding: cleanNum(r.Redondeo) || 1, safety_pct: cleanNum(r.Stock_Seguridad_Pct) / 100 || 0.2,
-      stock: cleanNum(r.Stock_Disponible), cost: ci.cost, prev_cost: ci.prev
-    });
-    if (cleanNum(r.Decision_Compra) > 0 || r.Proveedor || r.OC) {
-      compMap.set(code, { mat_code: code, decision_qty: cleanNum(r.Decision_Compra), provider: String(r.Proveedor || ""), oc: String(r.OC || ""), w1: 0, w2: 0, w3: 0, w4: 0, w5: 0 });
-    }
-  });
-
-  if (wb.SheetNames.includes("Plan_Produccion")) {
-    XLSX.utils.sheet_to_json(wb.Sheets["Plan_Produccion"]).forEach(r => {
-      const code = String(r.Codigo || "").trim();
-      if (!code) return;
-      skuMap.set(code, {
-        code, name: String(r.SKU || code).trim(), category: String(r.Categoria || "GENERAL").trim().toUpperCase(),
-        units_per_case: cleanNum(r.Unds_Caja) || 12, net_weight_per_case: cleanNum(r.Peso_Caja_Kg) || 1,
-        batch_size_kg: cleanNum(r.Lote_Kg) || 1000, yield_pct: cleanNum(r.Rendimiento_Pct) || 98,
-        batch_size_cases: cleanNum(r.Lote_Cajas) || 100
-      });
-      planMap.set(code, {
-        sku_code: code, forecast: cleanNum(r.Forecast), plan_qty: cleanNum(r.Plan_Mes),
-        w1: cleanNum(r.Sem_1), w2: cleanNum(r.Sem_2), w3: cleanNum(r.Sem_3), w4: cleanNum(r.Sem_4), w5: cleanNum(r.Sem_5)
-      });
-    });
-  }
-
-  XLSX.utils.sheet_to_json(wb.Sheets["Formulas_BOM"]).forEach(r => {
-    const s = String(r.Codigo_SKU || "").trim(), m = String(r.Codigo_Insumo || "").trim(), q = cleanNum(r.Cant_Por_Lote);
-    if (s && m && q > 0 && skuMap.has(s) && matMap.has(m)) bomMap.set(`${s}__${m}`, { sku_code: s, mat_code: m, qty_per_batch: q });
-  });
-
-  return { materials: [...matMap.values()], skus: [...skuMap.values()], bom: [...bomMap.values()], planItems: [...planMap.values()], compras: [...compMap.values()] };
 }
 
 // -------------------- EXPORTACIÓN COMPLETA EXCEL (.XLSX) DE 6 HOJAS --------------------
